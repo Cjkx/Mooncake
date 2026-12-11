@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
@@ -36,6 +38,8 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <sys/mman.h>
 #include <thread>
 
 #include "config.h"
@@ -810,6 +814,80 @@ void RdmaContext::closeDmabufExport(DmabufExport &exp) {
     }
 }
 
+namespace {
+
+// MC_TPU_PEER_MEM: register a TPU device address D by mapping it through the
+// TPU runtime and registering the host mapping with iova D. Off by default;
+// the TPU-specific build turns it on. libtpuv7_rt is loaded lazily so builds
+// that never see TPU memory keep no dependency on it.
+bool tpuPeerMemEnabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("MC_TPU_PEER_MEM");
+        return e && std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+using TpuGetFdFn = int (*)(int *fd);
+
+TpuGetFdFn tpuGetFd() {
+    static std::once_flag once;
+    static TpuGetFdFn fn = nullptr;
+    std::call_once(once, []() {
+        void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return;
+        fn = reinterpret_cast<TpuGetFdFn>(dlsym(handle, "tpuRtGetFd"));
+    });
+    return fn;
+}
+
+}  // namespace
+
+struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
+                                                    int access,
+                                                    MemoryRegionMeta &mrMeta) {
+    auto get_fd = tpuGetFd();
+    if (!get_fd) {
+        LOG(ERROR) << device_name_ << ": MC_TPU_PEER_MEM is set but "
+                   << "libtpuv7_rt.so/tpuRtGetFd is unavailable; cannot "
+                   << "register TPU memory at " << addr;
+        return nullptr;
+    }
+    int fd = -1;
+    if (get_fd(&fd) != 0 || fd < 0) {
+        LOG(ERROR) << device_name_ << ": tpuRtGetFd failed for TPU memory at "
+                   << addr;
+        return nullptr;
+    }
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t map_start = dev_addr & ~(uintptr_t)(page - 1);
+    size_t map_size = (dev_addr - map_start) + length;
+    map_size = (map_size + page - 1) & ~(uintptr_t)(page - 1);
+    void *base = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      fd, (off_t)map_start);
+    if (base == MAP_FAILED) {
+        LOG(ERROR) << device_name_ << ": mmap of TPU memory " << addr
+                   << " length " << length << " failed: " << strerror(errno);
+        return nullptr;
+    }
+    auto *mr = ibv_reg_mr_iova2(pd_, base, map_size, map_start, access);
+    if (!mr) {
+        LOG(ERROR) << device_name_ << ": ibv_reg_mr_iova2 for TPU memory "
+                   << addr << " (host mapping " << base << ", iova "
+                   << reinterpret_cast<void *>(map_start)
+                   << ") failed: " << strerror(errno);
+        munmap(base, map_size);
+        return nullptr;
+    }
+    mrMeta.tpu_mmap_base = base;
+    mrMeta.tpu_mmap_size = map_size;
+    LOG(INFO) << device_name_ << ": registered TPU memory " << addr
+              << " length " << length << " through host mapping " << base
+              << " with the device address as iova";
+    return mr;
+}
+
 int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
                                               int access,
                                               const DmabufExport &exp,
@@ -896,10 +974,14 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
         }
     } else {
         mrMeta.mr = ibv_reg_mr(pd_, addr, length, access);
+        if (!mrMeta.mr && errno == EFAULT && tpuPeerMemEnabled())
+            mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta);
     }
 #else
     (void)exp;
     mrMeta.mr = ibv_reg_mr(pd_, addr, length, access);
+    if (!mrMeta.mr && errno == EFAULT && tpuPeerMemEnabled())
+        mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta);
 #endif
     if (!mrMeta.mr) {
         PLOG(ERROR) << "Failed to register memory " << addr << " length "
@@ -986,7 +1068,12 @@ int RdmaContext::unregisterMemoryRegion(void *addr) {
         LOG(ERROR) << "Failed to unregister memory " << addr;
         return ERR_CONTEXT;
     }
-    if (madvise(region_addr, region_length, MADV_DOFORK) != 0) {
+    // Memory registered through the TPU branch (MC_TPU_PEER_MEM) is an
+    // mmap() of device memory that never carried MADV_DONTFORK, so there is
+    // no fork state to restore; madvise() on it only fails.
+    if (iter->second.tpu_mmap_base) {
+        munmap(iter->second.tpu_mmap_base, iter->second.tpu_mmap_size);
+    } else if (madvise(region_addr, region_length, MADV_DOFORK) != 0) {
         PLOG(WARNING) << "Failed to restore fork state for memory region at "
                       << region_addr << " (" << region_length
                       << " bytes), deregister already succeeded";

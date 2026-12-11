@@ -102,6 +102,10 @@ struct MemoryRegionMeta {
     void *addr;
     size_t length;
     struct ibv_mr *mr;
+    // MC_TPU_PEER_MEM only: host mapping created for a TPU device address and
+    // released together with the MR.
+    void *tpu_mmap_base = nullptr;
+    size_t tpu_mmap_size = 0;
 };
 
 // A dma_buf handle exported once for a buffer and shared across every NIC's
@@ -184,6 +188,13 @@ class RdmaContext {
     int registerMemoryRegionInternal(void *addr, size_t length, int access,
                                      const DmabufExport &exp,
                                      MemoryRegionMeta &mrMeta);
+
+    // MC_TPU_PEER_MEM: map a TPU device address through the TPU runtime
+    // (tpuRtGetFd + mmap) and register the host mapping with the device
+    // address as iova, so peers can address the buffer by the device address.
+    struct ibv_mr *registerTpuDeviceMemory(void *addr, size_t length,
+                                           int access,
+                                           MemoryRegionMeta &mrMeta);
 
     // True when this NIC can register the exported GPU memory through Data
     // Direct: its Data Direct function and the GPU share a PCI root, or the
