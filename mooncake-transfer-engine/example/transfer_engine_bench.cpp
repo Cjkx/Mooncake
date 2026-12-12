@@ -131,6 +131,12 @@ DEFINE_string(backend, "classic", "Backend to use: classic|tent");
 DEFINE_string(nic_hint, "",
               "Preferred local RNIC for each request, e.g. mlx5_3 "
               "(classic RDMA only)");
+DEFINE_bool(use_tpu, false,
+            "Allocate the data buffer from TPU memory with tpuRtMalloc and "
+            "register the device address D; requires MC_TPU_PEER_MEM=1 and "
+            "libtpuv7_rt.so on LD_LIBRARY_PATH");
+DEFINE_int32(tpu_chip, 0, "TPU chip to allocate the buffer on with --use_tpu");
+
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||    \
     defined(USE_MACA) || defined(USE_HYGON) || defined(USE_COREX) || \
@@ -462,11 +468,89 @@ void freeNeuronMemory(void* addr) {
 }  // namespace
 #endif  // USE_EFA
 
+// TPU memory: allocate through libtpuv7_rt (dlopen'd so hosts without a TPU
+// runtime need no dependency) and hand the *device* address to
+// registerLocalMemory(). With MC_TPU_PEER_MEM=1 the RDMA transport maps D
+// through tpuRtGetFd()+mmap() and registers it with iova D, which is the
+// address vLLM publishes. Registration requires the chip owning D to be the
+// current tpuRt device, so exactly one buffer is used per process.
+namespace {
+
+using TpuRtStatus = int;
+using TpuRtInitFn = TpuRtStatus (*)();
+using TpuRtSetDeviceFn = TpuRtStatus (*)(int);
+using TpuRtMallocFn = TpuRtStatus (*)(void**, unsigned long long, int);
+using TpuRtFreeFn = TpuRtStatus (*)(void**, int);
+
+struct TpuRuntime {
+    TpuRtInitFn init = nullptr;
+    TpuRtSetDeviceFn set_device = nullptr;
+    TpuRtMallocFn malloc = nullptr;
+    TpuRtFreeFn free = nullptr;
+
+    bool ok() const { return init && set_device && malloc && free; }
+};
+
+const TpuRuntime* tpuRuntime() {
+    static const TpuRuntime rt = []() {
+        TpuRuntime r;
+        void* handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            LOG(ERROR) << "--use_tpu: cannot open libtpuv7_rt.so: "
+                       << dlerror();
+            return r;
+        }
+        r.init = reinterpret_cast<TpuRtInitFn>(dlsym(handle, "tpuRtInit"));
+        r.set_device =
+            reinterpret_cast<TpuRtSetDeviceFn>(dlsym(handle, "tpuRtSetDevice"));
+        r.malloc =
+            reinterpret_cast<TpuRtMallocFn>(dlsym(handle, "tpuRtMalloc"));
+        r.free = reinterpret_cast<TpuRtFreeFn>(dlsym(handle, "tpuRtFree"));
+        if (!r.ok())
+            LOG(ERROR) << "--use_tpu: libtpuv7_rt.so is missing one of "
+                          "tpuRtInit/tpuRtSetDevice/tpuRtMalloc/tpuRtFree";
+        return r;
+    }();
+    return &rt;
+}
+
+void* allocateTpuMemory(size_t size) {
+    const TpuRuntime* rt = tpuRuntime();
+    if (!rt->ok()) return nullptr;
+    if (rt->init() != 0) {
+        LOG(ERROR) << "--use_tpu: tpuRtInit failed";
+        return nullptr;
+    }
+    if (rt->set_device(FLAGS_tpu_chip) != 0) {
+        LOG(ERROR) << "--use_tpu: tpuRtSetDevice(" << FLAGS_tpu_chip
+                   << ") failed";
+        return nullptr;
+    }
+    void* dev = nullptr;
+    if (rt->malloc(&dev, size, 0) != 0 || !dev) {
+        LOG(ERROR) << "--use_tpu: tpuRtMalloc(" << size << ") on chip "
+                   << FLAGS_tpu_chip << " failed";
+        return nullptr;
+    }
+    LOG(INFO) << "Allocated " << size << " bytes of TPU memory on chip "
+              << FLAGS_tpu_chip << ": D=" << dev;
+    return dev;
+}
+
+void freeTpuMemory(void* addr) {
+    const TpuRuntime* rt = tpuRuntime();
+    if (rt->ok() && addr) rt->free(&addr, 0);
+}
+
+}  // namespace
+
 static void* allocateMemoryPool(size_t size, int buffer_id,
                                 bool from_vram = false) {
 #ifdef USE_EFA
     if (FLAGS_neuron_device >= 0) return allocateNeuronMemory(size, buffer_id);
 #endif
+    if (FLAGS_use_tpu) return allocateTpuMemory(size);
+
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||    \
     defined(USE_MACA) || defined(USE_HYGON) || defined(USE_COREX) || \
     defined(USE_MLU) || defined(USE_UBSHMEM) || defined(USE_SUPA) || \
@@ -554,6 +638,10 @@ static void* allocateMemoryPool(size_t size, int buffer_id,
 }
 
 static void freeMemoryPool(void* addr, size_t size) {
+    if (FLAGS_use_tpu) {
+        freeTpuMemory(addr);
+        return;
+    }
 #ifdef USE_EFA
     if (FLAGS_neuron_device >= 0) {
         freeNeuronMemory(addr);
@@ -686,6 +774,12 @@ static inline void setWorkerDeviceIfNeeded() {
 
 // Common helper to determine buffer count based on GPU/NUMA configuration
 static int determineBufferCount() {
+    if (FLAGS_use_tpu) {
+        // Exactly one buffer: the TPU registration maps D through the current
+        // tpuRt device, which allocateBuffers() pins to --tpu_chip.
+        LOG(INFO) << "TPU memory is used, chip " << FLAGS_tpu_chip;
+        return 1;
+    }
 #ifdef USE_EFA
     if (FLAGS_neuron_device >= 0) {
         LOG(INFO) << "Neuron HBM is used, " << FLAGS_neuron_device_count
