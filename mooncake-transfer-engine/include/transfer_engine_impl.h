@@ -141,6 +141,13 @@ class TransferEngineImpl {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
+    // See TransferEngine::registerLocalMemoryTpu. Marks every installed
+    // transport as TPU for the duration of this call, then takes the ordinary
+    // registration path so chunking, metadata and rollback behave the same.
+    int registerLocalMemoryTpu(void* dev_addr, size_t length, int chip,
+                               const std::string& location,
+                               bool remote_accessible);
+
     int unregisterLocalMemory(void* addr, bool update_metadata = true);
 
     Status submitTransfer(BatchID batch_id,

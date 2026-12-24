@@ -128,6 +128,15 @@ struct DmabufExport {
     int device = -1;
 };
 
+// Mooncake fork: explicit TPU registration (TransferEngine::
+// registerLocalMemoryTpu). The hint lives in thread-local storage and applies
+// to every registration made on this thread until it is cleared, which the
+// transport does when the call that set it returns.
+void setThreadTpuRegistrationHint(bool enabled, int chip);
+// Returns true when the hint is set; *chip receives -1 (keep the runtime's
+// current chip) or the chip number to select.
+bool threadTpuRegistrationHint(int *chip);
+
 // RdmaContext represents the set of resources controlled by each local NIC,
 // including Memory Region, CQ, EndPoint (QPs), etc.
 class RdmaContext {
@@ -189,12 +198,16 @@ class RdmaContext {
                                      const DmabufExport &exp,
                                      MemoryRegionMeta &mrMeta);
 
-    // MC_TPU_PEER_MEM: map a TPU device address through the TPU runtime
-    // (tpuRtGetFd + mmap) and register the host mapping with the device
-    // address as iova, so peers can address the buffer by the device address.
+    // MC_TPU_PEER_MEM or registerLocalMemoryTpu: map a TPU device address
+    // through the TPU runtime (tpuRtGetFd + mmap) and register the host
+    // mapping with the device address as iova, so peers can address the
+    // buffer by the device address. chip >= 0 selects that chip with
+    // tpuRtSetDevice() before the descriptor is taken; -1 keeps the runtime's
+    // current chip.
     struct ibv_mr *registerTpuDeviceMemory(void *addr, size_t length,
                                            int access,
-                                           MemoryRegionMeta &mrMeta);
+                                           MemoryRegionMeta &mrMeta,
+                                           int chip = -1);
 
     // True when this NIC can register the exported GPU memory through Data
     // Direct: its Data Direct function and the GPU share a PCI root, or the

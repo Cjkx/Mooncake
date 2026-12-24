@@ -1126,6 +1126,11 @@ std::vector<Transport*> MultiTransport::listTransports() {
     return transport_list;
 }
 
+void MultiTransport::setTpuRegistrationHint(bool enabled, int chip) {
+    for (auto& entry : transport_map_)
+        entry.second->setTpuRegistrationHint(enabled, chip);
+}
+
 void* MultiTransport::getBaseAddr() {
 #ifdef USE_CXL
     Transport* transport = getTransport("cxl");

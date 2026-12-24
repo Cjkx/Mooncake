@@ -292,6 +292,13 @@ class TransferEnginePy {
                        const std::string &location = kWildcardLocation,
                        bool remote_accessible = true);
 
+    // Mooncake fork: register TPU chip memory by its device address (a
+    // torch_tpu tensor's data_ptr); see TransferEngine::registerLocalMemoryTpu.
+    // chip >= 0 selects that chip before the device descriptor is taken.
+    int registerTpuMemory(uintptr_t dev_addr, size_t capacity, int chip,
+                          const std::string &location,
+                          bool remote_accessible);
+
     // must be called before TransferEnginePy::~TransferEnginePy()
     int unregisterMemory(uintptr_t buffer_addr);
 

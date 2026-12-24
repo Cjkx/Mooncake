@@ -1423,6 +1423,15 @@ int TransferEnginePy::registerMemory(uintptr_t buffer_addr, size_t capacity,
                                         remote_accessible);
 }
 
+int TransferEnginePy::registerTpuMemory(uintptr_t dev_addr, size_t capacity,
+                                        int chip, const std::string& location,
+                                        bool remote_accessible) {
+    pybind11::gil_scoped_release release;
+    char* buffer = reinterpret_cast<char*>(dev_addr);
+    return engine_->registerLocalMemoryTpu(buffer, capacity, chip, location,
+                                           remote_accessible);
+}
+
 int TransferEnginePy::unregisterMemory(uintptr_t buffer_addr) {
     pybind11::gil_scoped_release release;
     char* buffer = reinterpret_cast<char*>(buffer_addr);
@@ -2004,6 +2013,10 @@ PYBIND11_MODULE(engine, m) {
                  &TransferEnginePy::readBytesFromBuffer)
             .def("register_memory", &TransferEnginePy::registerMemory,
                  py::arg("buffer_addr"), py::arg("capacity"),
+                 py::arg("location") = kWildcardLocation,
+                 py::arg("remote_accessible") = true)
+            .def("register_tpu_memory", &TransferEnginePy::registerTpuMemory,
+                 py::arg("dev_addr"), py::arg("capacity"), py::arg("chip") = -1,
                  py::arg("location") = kWildcardLocation,
                  py::arg("remote_accessible") = true)
             .def("unregister_memory", &TransferEnginePy::unregisterMemory)

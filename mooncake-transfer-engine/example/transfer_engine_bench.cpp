@@ -133,8 +133,8 @@ DEFINE_string(nic_hint, "",
               "(classic RDMA only)");
 DEFINE_bool(use_tpu, false,
             "Allocate the data buffer from TPU memory with tpuRtMalloc and "
-            "register the device address D; requires MC_TPU_PEER_MEM=1 and "
-            "libtpuv7_rt.so on LD_LIBRARY_PATH");
+            "register the device address D with registerLocalMemoryTpu(); "
+            "requires libtpuv7_rt.so on LD_LIBRARY_PATH");
 DEFINE_int32(tpu_chip, 0, "TPU chip to allocate the buffer on with --use_tpu");
 
 
@@ -470,10 +470,10 @@ void freeNeuronMemory(void* addr) {
 
 // TPU memory: allocate through libtpuv7_rt (dlopen'd so hosts without a TPU
 // runtime need no dependency) and hand the *device* address to
-// registerLocalMemory(). With MC_TPU_PEER_MEM=1 the RDMA transport maps D
-// through tpuRtGetFd()+mmap() and registers it with iova D, which is the
-// address vLLM publishes. Registration requires the chip owning D to be the
-// current tpuRt device, so exactly one buffer is used per process.
+// registerLocalMemoryTpu(), which maps D through tpuRtGetFd()+mmap() and
+// registers it with iova D, the address vLLM publishes. The chip owning D is
+// selected explicitly (--tpu_chip -> tpuRtSetDevice), so exactly one buffer is
+// used per process.
 namespace {
 
 using TpuRtStatus = int;
@@ -1072,8 +1072,16 @@ int initiator() {
 
     auto addr = allocateBuffers();
     for (int i = 0; i < buffer_num; ++i) {
-        int rc = engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
-                                             getLocationName(i));
+        // --use_tpu: declare the buffer a TPU device address up front, so the
+        // registration does not depend on MC_TPU_PEER_MEM or on the error code
+        // of a failed ordinary registration.
+        int rc = FLAGS_use_tpu
+                     ? engine->registerLocalMemoryTpu(addr[i],
+                                                      FLAGS_buffer_size,
+                                                      FLAGS_tpu_chip,
+                                                      getLocationName(i))
+                     : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
+                                                   getLocationName(i));
         LOG_ASSERT(!rc);
     }
 
@@ -1142,8 +1150,16 @@ int target() {
 
     auto addr = allocateBuffers();
     for (int i = 0; i < buffer_num; ++i) {
-        int rc = engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
-                                             getLocationName(i));
+        // --use_tpu: declare the buffer a TPU device address up front, so the
+        // registration does not depend on MC_TPU_PEER_MEM or on the error code
+        // of a failed ordinary registration.
+        int rc = FLAGS_use_tpu
+                     ? engine->registerLocalMemoryTpu(addr[i],
+                                                      FLAGS_buffer_size,
+                                                      FLAGS_tpu_chip,
+                                                      getLocationName(i))
+                     : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
+                                                   getLocationName(i));
         LOG_ASSERT(!rc);
     }
 

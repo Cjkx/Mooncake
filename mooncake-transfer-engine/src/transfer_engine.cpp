@@ -193,6 +193,14 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                       update_metadata);
 }
 
+int TransferEngine::registerLocalMemoryTpu(void* dev_addr, size_t length,
+                                           int chip,
+                                           const std::string& location,
+                                           bool remote_accessible) {
+    return impl_->registerLocalMemoryTpu(dev_addr, length, chip, location,
+                                         remote_accessible);
+}
+
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
     return impl_->unregisterLocalMemory(addr, update_metadata);
 }

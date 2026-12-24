@@ -96,6 +96,9 @@ class MultiTransport {
 
     std::vector<Transport *> listTransports();
 
+    // Mooncake fork: pass the TPU registration hint to every transport.
+    void setTpuRegistrationHint(bool enabled, int chip);
+
     void *getBaseAddr();
 
    private:

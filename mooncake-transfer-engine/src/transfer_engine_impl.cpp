@@ -787,6 +787,26 @@ bool TransferEngineImpl::checkOverlap(void* addr, uint64_t length) {
     return hasOverlapLocked(reinterpret_cast<uintptr_t>(addr), length);
 }
 
+int TransferEngineImpl::registerLocalMemoryTpu(void* dev_addr, size_t length,
+                                               int chip,
+                                               const std::string& location,
+                                               bool remote_accessible) {
+    if (length == 0) {
+        LOG(ERROR)
+            << "Transfer Engine does not support zero length memory region";
+        return ERR_INVALID_ARGUMENT;
+    }
+    // The hint lives in thread-local storage, and the registration below runs
+    // on this thread, so clearing it afterwards is enough.
+    struct HintReset {
+        MultiTransport* mt;
+        ~HintReset() { mt->setTpuRegistrationHint(false, -1); }
+    } reset{multi_transports_.get()};
+    multi_transports_->setTpuRegistrationHint(true, chip);
+    return registerLocalMemory(dev_addr, length, location, remote_accessible,
+                               true);
+}
+
 int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,

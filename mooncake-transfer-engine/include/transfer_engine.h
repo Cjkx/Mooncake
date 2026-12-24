@@ -171,6 +171,20 @@ class TransferEngine {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
+    // Mooncake fork: register memory that lives in TPU chip memory, given its
+    // device address (a torch_tpu tensor's data_ptr()). The address is
+    // published unchanged, so peers address this memory with the same value.
+    // chip >= 0 makes the transport select that chip with tpuRtSetDevice()
+    // before it takes the device descriptor; -1 keeps the runtime's current
+    // chip. Unlike the MC_TPU_PEER_MEM environment variable this does not
+    // depend on the error code of a failed ordinary registration. Only the
+    // RDMA transport can carry TPU memory; other installed transports fail
+    // the registration, which rolls back. Call unregisterLocalMemory() with
+    // the same device address when done.
+    int registerLocalMemoryTpu(void* dev_addr, size_t length, int chip = -1,
+                               const std::string& location = kWildcardLocation,
+                               bool remote_accessible = true);
+
     // Allocate shared memory that ShmTransport can export to same-host peers.
     // Requires ShmTransport (MC_FORCE_SHM=1 or installTransport("shm")).
     // Caller must registerLocalMemory before remote access. Returns nullptr

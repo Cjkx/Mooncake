@@ -841,14 +841,54 @@ TpuGetFdFn tpuGetFd() {
     return fn;
 }
 
+using TpuSetDeviceFn = int (*)(int);
+
+TpuSetDeviceFn tpuSetDevice() {
+    static std::once_flag once;
+    static TpuSetDeviceFn fn = nullptr;
+    std::call_once(once, []() {
+        void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return;
+        fn = reinterpret_cast<TpuSetDeviceFn>(dlsym(handle, "tpuRtSetDevice"));
+    });
+    return fn;
+}
+
 }  // namespace
+
+namespace {
+// Explicit TPU registration hint: set by RdmaTransport::setTpuRegistrationHint
+// for the duration of one registerLocalMemoryTpu() call on this thread.
+thread_local bool tpu_registration_hint_ = false;
+thread_local int tpu_registration_chip_ = -1;
+}  // namespace
+
+void setThreadTpuRegistrationHint(bool enabled, int chip) {
+    tpu_registration_hint_ = enabled;
+    tpu_registration_chip_ = enabled ? chip : -1;
+}
+
+bool threadTpuRegistrationHint(int *chip) {
+    if (!tpu_registration_hint_) return false;
+    if (chip) *chip = tpu_registration_chip_;
+    return true;
+}
 
 struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
                                                     int access,
-                                                    MemoryRegionMeta &mrMeta) {
+                                                    MemoryRegionMeta &mrMeta,
+                                                    int chip) {
+    if (chip >= 0) {
+        auto set_device = tpuSetDevice();
+        if (!set_device || set_device(chip) != 0) {
+            LOG(ERROR) << device_name_ << ": cannot select TPU chip " << chip
+                       << " with tpuRtSetDevice";
+            return nullptr;
+        }
+    }
     auto get_fd = tpuGetFd();
     if (!get_fd) {
-        LOG(ERROR) << device_name_ << ": MC_TPU_PEER_MEM is set but "
+        LOG(ERROR) << device_name_ << ": TPU registration requested but "
                    << "libtpuv7_rt.so/tpuRtGetFd is unavailable; cannot "
                    << "register TPU memory at " << addr;
         return nullptr;
@@ -861,14 +901,23 @@ struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
     }
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(addr);
+    // Bits above 54 of a device address may carry the chip number; they must
+    // not reach the mmap offset, which is an offset inside this chip's window.
+    // The iova keeps the full address, because peers address the buffer by the
+    // device address they were given.
+    constexpr uintptr_t kTpuOffsetMask = (uintptr_t(1) << 55) - 1;
+    const uintptr_t low = dev_addr & kTpuOffsetMask;
     const uintptr_t map_start = dev_addr & ~(uintptr_t)(page - 1);
-    size_t map_size = (dev_addr - map_start) + length;
+    const uintptr_t map_offset = low & ~(uintptr_t)(page - 1);
+    size_t map_size = (low - map_offset) + length;
     map_size = (map_size + page - 1) & ~(uintptr_t)(page - 1);
     void *base = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                      fd, (off_t)map_start);
+                      fd, (off_t)map_offset);
     if (base == MAP_FAILED) {
         LOG(ERROR) << device_name_ << ": mmap of TPU memory " << addr
-                   << " length " << length << " failed: " << strerror(errno);
+                   << " length " << length << " at offset 0x" << std::hex
+                   << map_offset << std::dec << " failed: "
+                   << strerror(errno);
         return nullptr;
     }
     auto *mr = ibv_reg_mr_iova2(pd_, base, map_size, map_start, access);
@@ -884,7 +933,9 @@ struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
     mrMeta.tpu_mmap_size = map_size;
     LOG(INFO) << device_name_ << ": registered TPU memory " << addr
               << " length " << length << " through host mapping " << base
-              << " with the device address as iova";
+              << " (chip " << (chip >= 0 ? std::to_string(chip) : "current")
+              << ", mmap offset 0x" << std::hex << map_offset << std::dec
+              << ") with the device address as iova";
     return mr;
 }
 
@@ -906,6 +957,20 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
     }
     mrMeta.addr = addr;
     mrMeta.length = length;
+    int tpu_chip = -1;
+    if (threadTpuRegistrationHint(&tpu_chip)) {
+        // Explicit TPU registration (registerLocalMemoryTpu): the caller
+        // promised a chip device address, so skip the probing done for
+        // ordinary memory.
+        mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta,
+                                            tpu_chip);
+        if (!mrMeta.mr) {
+            LOG(ERROR) << device_name_ << ": explicit TPU registration of "
+                       << addr << " length " << length << " failed";
+            return ERR_CONTEXT;
+        }
+        return 0;
+    }
 #if defined(USE_MLU) || defined(USE_MACA) || defined(USE_CUDA) || \
     defined(USE_HIP_DMABUF) || defined(USE_SUPA)
     if (exp.method == DmabufExport::Method::kDmabufReg) {

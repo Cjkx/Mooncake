@@ -424,6 +424,10 @@ int RdmaTransport::registerLocalMemory(void *addr, size_t length,
                                        update_metadata, false);
 }
 
+void RdmaTransport::setTpuRegistrationHint(bool enabled, int chip) {
+    setThreadTpuRegistrationHint(enabled, chip);
+}
+
 int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                                                const std::string &name,
                                                bool remote_accessible,

@@ -674,6 +674,11 @@ class Transport {
     virtual int unregisterLocalMemoryBatch(
         const std::vector<void *> &addr_list) = 0;
 
+    // Mooncake fork: the next registration on this thread is TPU chip memory
+    // (see TransferEngine::registerLocalMemoryTpu). Transports that cannot
+    // carry TPU memory ignore the hint.
+    virtual void setTpuRegistrationHint(bool /*enabled*/, int /*chip*/) {}
+
     virtual const char *getName() const = 0;
 };
 }  // namespace mooncake
