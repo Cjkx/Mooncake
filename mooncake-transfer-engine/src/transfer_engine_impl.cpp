@@ -594,8 +594,7 @@ Transport* TransferEngineImpl::installTransport(const std::string& proto,
     // invoked concurrently, a std::shared_lock<std::shared_mutex> should be
     // added to ensure thread safety.
     for (auto& [_, entry] : local_memory_regions_) {
-        int ret = transport->registerLocalMemory(
-            entry.addr, entry.length, entry.location, entry.remote_accessible);
+        int ret = entry.registerOn(transport, true);
         if (ret < 0) return nullptr;
     }
     return transport;
@@ -796,29 +795,36 @@ int TransferEngineImpl::registerLocalMemoryTpu(void* dev_addr, size_t length,
             << "Transfer Engine does not support zero length memory region";
         return ERR_INVALID_ARGUMENT;
     }
-    // The hint lives in thread-local storage, and the registration below runs
-    // on this thread, so clearing it afterwards is enough.
-    struct HintReset {
-        MultiTransport* mt;
-        ~HintReset() { mt->setTpuRegistrationHint(false, -1); }
-    } reset{multi_transports_.get()};
-    multi_transports_->setTpuRegistrationHint(true, chip);
-    return registerLocalMemory(dev_addr, length, location, remote_accessible,
-                               true);
+    if (!dev_addr || chip < -1 ||
+        length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(dev_addr))
+        return ERR_INVALID_ARGUMENT;
+    return registerRegion({dev_addr, length, location, remote_accessible, chip},
+                          true);
+}
+
+int TransferEngineImpl::MemoryRegion::registerOn(Transport* transport,
+                                                 bool update_metadata) const {
+    if (tpu_chip)
+        return transport->registerLocalMemoryTpu(addr, length, *tpu_chip,
+                                                 location, remote_accessible);
+    return transport->registerLocalMemory(addr, length, location,
+                                          remote_accessible, update_metadata);
 }
 
 int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,
                                             bool update_metadata) {
-    if (length == 0) {
-        LOG(ERROR)
-            << "Transfer Engine does not support zero length memory region";
-        return ERR_INVALID_ARGUMENT;
-    }
+    return registerRegion({addr, length, location, remote_accessible},
+                          update_metadata);
+}
 
-    std::vector<MemoryRegion> regions = {
-        {addr, length, location, remote_accessible}};
+int TransferEngineImpl::registerRegion(const MemoryRegion& region,
+                                       bool update_metadata) {
+    if (!region.length) return ERR_INVALID_ARGUMENT;
+    auto transports = multi_transports_->listTransports();
+    if (region.tpu_chip && transports.empty()) return ERR_NOT_IMPLEMENTED;
+    std::vector<MemoryRegion> regions = {region};
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)
             << "Transfer Engine does not support overlapped memory region";
@@ -826,10 +832,9 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     }
 
     std::vector<Transport*> attempted_transports;
-    for (auto transport : multi_transports_->listTransports()) {
+    for (auto transport : transports) {
         attempted_transports.push_back(transport);
-        int ret = transport->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata);
+        int ret = region.registerOn(transport, update_metadata);
         if (ret < 0) {
             // Roll back the transports that already registered so a partial
             // failure doesn't leave the region registered on some of them.
@@ -837,7 +842,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
             for (auto it = attempted_transports.rbegin();
                  it != attempted_transports.rend(); ++it) {
                 int rollback_ret =
-                    (*it)->unregisterLocalMemory(addr, update_metadata);
+                    (*it)->unregisterLocalMemory(region.addr, update_metadata);
                 if (rollback_ret != 0 &&
                     rollback_ret != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(WARNING)

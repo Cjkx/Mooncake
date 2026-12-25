@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -141,9 +142,6 @@ class TransferEngineImpl {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
-    // See TransferEngine::registerLocalMemoryTpu. Marks every installed
-    // transport as TPU for the duration of this call, then takes the ordinary
-    // registration path so chunking, metadata and rollback behave the same.
     int registerLocalMemoryTpu(void* dev_addr, size_t length, int chip,
                                const std::string& location,
                                bool remote_accessible);
@@ -432,7 +430,11 @@ class TransferEngineImpl {
         uint64_t length;
         std::string location;
         bool remote_accessible;
+        std::optional<int> tpu_chip = std::nullopt;
+        int registerOn(Transport* transport, bool update_metadata) const;
     };
+
+    int registerRegion(const MemoryRegion& region, bool update_metadata);
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
 

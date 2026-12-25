@@ -1749,6 +1749,28 @@ int TransferEnginePy::sendProbe(const std::string& peer_server_name) {
 
 namespace py = pybind11;
 
+namespace {
+// Keep torch optional: only the Tensor overload needs it. Extract all
+// Python attributes before registerTpuMemory releases the GIL.
+uintptr_t tpuTensorAddress(const py::object& tensor) {
+    if (!py::hasattr(tensor, "device") ||
+        !py::isinstance(tensor, py::module_::import("torch").attr("Tensor")))
+        throw py::type_error("expected a torch_tpu Tensor");
+    auto device = tensor.attr("device");
+    if (device.attr("type").cast<std::string>() != "tpu")
+        throw py::type_error("expected a TPU tensor");
+    const auto addr = tensor.attr("data_ptr")().cast<uintptr_t>();
+    if (!addr) throw py::value_error("invalid TPU tensor address");
+    // UnifiedAddr determines the chip. Some backends omit the index.
+    const auto index = py::getattr(device, "index", py::none());
+    if (!index.is_none() &&
+        index.cast<int>() != TransferEngine::tpuDeviceIndex(addr))
+        throw py::value_error(
+            "TPU tensor device does not match its unified address");
+    return addr;
+}
+}  // namespace
+
 // Implementation of coro_rpc_interface binding function
 void bind_coro_rpc_interface(py::module_& m) {
     // Note: RpcInterface, ReceivedData and ReceivedTensor are already
@@ -2016,10 +2038,37 @@ PYBIND11_MODULE(engine, m) {
                  py::arg("location") = kWildcardLocation,
                  py::arg("remote_accessible") = true)
             .def("register_tpu_memory", &TransferEnginePy::registerTpuMemory,
-                 py::arg("dev_addr"), py::arg("capacity"), py::arg("chip") = -1,
+                 py::arg("dev_addr"), py::arg("capacity"),
+                 py::arg("chip") = TransferEngine::kAutoTpuChip,
                  py::arg("location") = kWildcardLocation,
-                 py::arg("remote_accessible") = true)
+                 py::arg("remote_accessible") = true,
+                 "Infer chip from torch_tpu data_ptr(). For raw tpuRtMalloc "
+                 "pointers pass chip explicitly.")
+            .def(
+                "register_tpu_memory",
+                [](TransferEnginePy& self, const py::object& tensor,
+                   const std::string& location, bool remote_accessible) {
+                    const auto addr = tpuTensorAddress(tensor);
+                    const auto size = tensor.attr("nbytes").cast<size_t>();
+                    if (!size || !tensor.attr("is_contiguous")().cast<bool>())
+                        throw py::value_error(
+                            "expected a nonempty contiguous TPU tensor");
+                    return self.registerTpuMemory(addr, size,
+                                                  TransferEngine::kAutoTpuChip,
+                                                  location, remote_accessible);
+                },
+                py::arg("tensor"), py::kw_only(),
+                py::arg("location") = kWildcardLocation,
+                py::arg("remote_accessible") = true,
+                "Keep the tensor alive and its storage unchanged until "
+                "unregister_memory succeeds.")
             .def("unregister_memory", &TransferEnginePy::unregisterMemory)
+            .def(
+                "unregister_memory",
+                [](TransferEnginePy& self, const py::object& tensor) {
+                    return self.unregisterMemory(tpuTensorAddress(tensor));
+                },
+                py::arg("tensor"))
             .def("batch_register_memory",
                  &TransferEnginePy::batchRegisterMemory,
                  py::arg("buffer_addresses"), py::arg("capacities"),

@@ -40,6 +40,7 @@
 #include "hip_device_guard.h"
 #include "memory_location.h"
 #include "topology.h"
+#include "tpu_registration.h"
 #include "transport/batch_registration.h"
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #include "transport/rdma_transport/rdma_context.h"
@@ -424,15 +425,37 @@ int RdmaTransport::registerLocalMemory(void *addr, size_t length,
                                        update_metadata, false);
 }
 
-void RdmaTransport::setTpuRegistrationHint(bool enabled, int chip) {
-    setThreadTpuRegistrationHint(enabled, chip);
+int RdmaTransport::registerLocalMemoryTpu(void *addr, size_t length, int chip,
+                                          const std::string &name,
+                                          bool remote_accessible) {
+    // Validate before chunking: no chunk may wrap into another chip window.
+    if (!tpu::validRange(reinterpret_cast<uintptr_t>(addr), length))
+        return ERR_INVALID_ARGUMENT;
+    const auto mode = tpu::registrationMode();
+    const bool legacy = mode == tpu::Mode::Legacy;
+    if (mode == tpu::Mode::Invalid) {
+        LOG(ERROR)
+            << "Invalid MC_TPU_REG_MODE or rdma_peer_by_addr not enabled";
+        return ERR_INVALID_ARGUMENT;
+    }
+    // Serialize all chunks and NICs, even with MC_ENABLE_PARALLEL_REG_MR=1.
+    tpu::RegistrationGuard guard(mode);
+    if (guard.error()) {
+        LOG(ERROR) << "Cannot lock TPU registration at " << tpu::lockPath()
+                   << ": " << strerror(guard.error());
+        return ERR_CONTEXT;
+    }
+    LOG_FIRST_N(INFO, 1) << "TPU registration mode: "
+                         << (legacy ? "legacy (serialized)" : "by_addr");
+    int fd = RdmaContext::tpuDeviceFd(chip);
+    if (fd < 0) return ERR_CONTEXT;
+    return registerLocalMemoryInternal(addr, length, name, remote_accessible,
+                                       true, legacy, fd);
 }
 
-int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
-                                               const std::string &name,
-                                               bool remote_accessible,
-                                               bool update_metadata,
-                                               bool force_sequential) {
+int RdmaTransport::registerLocalMemoryInternal(
+    void *addr, size_t length, const std::string &name, bool remote_accessible,
+    bool update_metadata, bool force_sequential, int tpu_fd) {
     int access_rights = IBV_ACCESS_LOCAL_WRITE;
     if (remote_accessible)
         access_rights |= IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
@@ -450,7 +473,11 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // takes its own reference), so it is closed once, on any return path, by
     // the RAII guard below.
     DmabufExport dmabuf_exp;
-    if (!context_list_.empty()) {
+    const bool is_tpu = tpu_fd >= 0;
+    if (is_tpu) {
+        dmabuf_exp.method = DmabufExport::Method::kTpuReg;
+        dmabuf_exp.tpu_fd = tpu_fd;
+    } else if (!context_list_.empty()) {
         int eret = RdmaContext::exportDmabuf(addr, length, dmabuf_exp);
         if (eret != 0) {
             LOG(ERROR) << "Failed to export dma_buf for addr=" << addr;
@@ -506,7 +533,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // ARM64 kernel built with 64 KiB pages) every ordinary mapping reports that
     // base page in KernelPageSize, so a fixed 4 KiB threshold would misclassify
     // a regular buffer as HugeTLB and reintroduce the false rejection there.
-    const size_t buffer_page_size = detectBufferPageSize(addr);
+    const size_t buffer_page_size = is_tpu ? 0 : detectBufferPageSize(addr);
     static const size_t base_page_size =
         static_cast<size_t>(sysconf(_SC_PAGESIZE));
     if (chunk_limit > 0 && buffer_page_size > base_page_size) {
@@ -532,6 +559,12 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // alignment stays 1, while Data Direct only applies to device memory,
     // whose mappings report the base page size.
     size_t alignment = 1;
+    if (is_tpu) {
+        // TPU MRs cover both the page prefix and the rounded-up tail.
+        alignment = base_page_size;
+        chunk_limit -= chunk_limit % alignment;
+        if (!chunk_limit) return ERR_INVALID_ARGUMENT;
+    }
 #ifdef USE_CUDA
     if (dmabuf_exp.method == DmabufExport::Method::kDmabufReg &&
         globalConfig().rdma_data_direct) {
@@ -608,7 +641,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // pre-touch thread only adds a DMA-BUF import (and a BAR1 mapping) of its
     // block, so skip it there.
     const bool do_pre_touch =
-        dmabuf_exp.method != DmabufExport::Method::kDmabufReg &&
+        !is_tpu && dmabuf_exp.method != DmabufExport::Method::kDmabufReg &&
         context_list_.size() > 0 && std::thread::hardware_concurrency() >= 4 &&
         length >= (size_t)4 * 1024 * 1024 * 1024;
 
@@ -710,7 +743,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         // Registration faults in untouched host pages. Resolve the original
         // buffer's first page only after it has been pinned, or NUMA discovery
         // can retain "*" and select NICs on unrelated NUMA nodes.
-        if (ci == 0 && name == kWildcardLocation) {
+        if (!is_tpu && ci == 0 && name == kWildcardLocation) {
             const auto entries = getMemoryLocation(addr, length, true);
             resolved_name = entries[0].location;
         }

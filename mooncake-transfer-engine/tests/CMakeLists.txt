@@ -595,6 +595,10 @@ target_link_libraries(rdma_context_reprobe_test PUBLIC transfer_engine gtest
                                                        gtest_main)
 add_test(NAME rdma_context_reprobe_test COMMAND rdma_context_reprobe_test)
 
+add_executable(tpu_registration_test ${WORKSPACE}/tpu_registration_test.cpp)
+target_link_libraries(tpu_registration_test PRIVATE gtest gtest_main)
+add_test(NAME tpu_registration_test COMMAND tpu_registration_test)
+
 add_executable(rdma_unregister_retry_test
                ${WORKSPACE}/rdma_unregister_retry_test.cpp)
 target_link_libraries(rdma_unregister_retry_test PUBLIC transfer_engine gtest

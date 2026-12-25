@@ -84,15 +84,17 @@ class RdmaTransport : public Transport {
     int unregisterLocalMemoryBatch(
         const std::vector<void *> &addr_list) override;
 
-    void setTpuRegistrationHint(bool enabled, int chip) override;
+    int registerLocalMemoryTpu(void *addr, size_t length, int chip,
+                               const std::string &location,
+                               bool remote_accessible) override;
 
    private:
     // Internal version with force_sequential option to avoid nested parallelism
     int registerLocalMemoryInternal(void *addr, size_t length,
                                     const std::string &location,
                                     bool remote_accessible,
-                                    bool update_metadata,
-                                    bool force_sequential);
+                                    bool update_metadata, bool force_sequential,
+                                    int tpu_fd = -1);
 
     int unregisterLocalMemoryInternal(void *addr, bool update_metadata,
                                       bool force_sequential);

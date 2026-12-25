@@ -58,6 +58,7 @@
 #include "transport/rdma_transport/rdma_gid_probe.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
 #include "transport/rdma_transport/rdma_transport.h"
+#include "tpu_registration.h"
 #include "transport/rdma_transport/worker_pool.h"
 #include "transport/transport.h"
 
@@ -510,6 +511,8 @@ int RdmaContext::deconstruct() {
         if (ret) {
             LOG(ERROR) << "Failed to unregister memory region: "
                        << strerror(ret);
+        } else if (entry.tpu_mmap_base) {
+            munmap(entry.tpu_mmap_base, entry.tpu_mmap_size);
         }
     }
     memory_region_map_.clear();
@@ -828,85 +831,45 @@ bool tpuPeerMemEnabled() {
     return enabled;
 }
 
-using TpuGetFdFn = int (*)(int *fd);
-
-TpuGetFdFn tpuGetFd() {
-    static std::once_flag once;
-    static TpuGetFdFn fn = nullptr;
-    std::call_once(once, []() {
-        void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return;
-        fn = reinterpret_cast<TpuGetFdFn>(dlsym(handle, "tpuRtGetFd"));
-    });
-    return fn;
-}
-
-using TpuSetDeviceFn = int (*)(int);
-
-TpuSetDeviceFn tpuSetDevice() {
-    static std::once_flag once;
-    static TpuSetDeviceFn fn = nullptr;
-    std::call_once(once, []() {
-        void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return;
-        fn = reinterpret_cast<TpuSetDeviceFn>(dlsym(handle, "tpuRtSetDevice"));
-    });
-    return fn;
-}
-
 }  // namespace
 
-namespace {
-// Explicit TPU registration hint: set by RdmaTransport::setTpuRegistrationHint
-// for the duration of one registerLocalMemoryTpu() call on this thread.
-thread_local bool tpu_registration_hint_ = false;
-thread_local int tpu_registration_chip_ = -1;
-}  // namespace
-
-void setThreadTpuRegistrationHint(bool enabled, int chip) {
-    tpu_registration_hint_ = enabled;
-    tpu_registration_chip_ = enabled ? chip : -1;
-}
-
-bool threadTpuRegistrationHint(int *chip) {
-    if (!tpu_registration_hint_) return false;
-    if (chip) *chip = tpu_registration_chip_;
-    return true;
+int RdmaContext::tpuDeviceFd(int chip) {
+    static const auto rt = [] {
+        tpu::Runtime api;
+        void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            LOG(ERROR) << "Cannot load libtpuv7_rt.so: " << dlerror();
+            return api;
+        }
+        api.get_fd =
+            reinterpret_cast<tpu::Runtime::Get>(dlsym(handle, "tpuRtGetFd"));
+        api.get_device = reinterpret_cast<tpu::Runtime::Get>(
+            dlsym(handle, "tpuRtGetDevice"));
+        api.set_device = reinterpret_cast<tpu::Runtime::Set>(
+            dlsym(handle, "tpuRtSetDevice"));
+        return api;
+    }();
+    const int fd = rt.borrowFd(chip);
+    if (fd < 0)
+        LOG(ERROR)
+            << "Cannot resolve TPU descriptor or restore device for chip "
+            << chip;
+    return fd;
 }
 
 struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
                                                     int access,
                                                     MemoryRegionMeta &mrMeta,
-                                                    int chip) {
-    if (chip >= 0) {
-        auto set_device = tpuSetDevice();
-        if (!set_device || set_device(chip) != 0) {
-            LOG(ERROR) << device_name_ << ": cannot select TPU chip " << chip
-                       << " with tpuRtSetDevice";
-            return nullptr;
-        }
-    }
-    auto get_fd = tpuGetFd();
-    if (!get_fd) {
-        LOG(ERROR) << device_name_ << ": TPU registration requested but "
-                   << "libtpuv7_rt.so/tpuRtGetFd is unavailable; cannot "
-                   << "register TPU memory at " << addr;
-        return nullptr;
-    }
-    int fd = -1;
-    if (get_fd(&fd) != 0 || fd < 0) {
-        LOG(ERROR) << device_name_ << ": tpuRtGetFd failed for TPU memory at "
-                   << addr;
-        return nullptr;
-    }
+                                                    int fd) {
+    if (fd < 0) return nullptr;
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     const uintptr_t dev_addr = reinterpret_cast<uintptr_t>(addr);
     // Bits above 54 of a device address may carry the chip number; they must
     // not reach the mmap offset, which is an offset inside this chip's window.
     // The iova keeps the full address, because peers address the buffer by the
     // device address they were given.
-    constexpr uintptr_t kTpuOffsetMask = (uintptr_t(1) << 55) - 1;
-    const uintptr_t low = dev_addr & kTpuOffsetMask;
+    if (!tpu::validRange(dev_addr, length)) return nullptr;
+    const uintptr_t low = dev_addr & tpu::kOffsetMask;
     const uintptr_t map_start = dev_addr & ~(uintptr_t)(page - 1);
     const uintptr_t map_offset = low & ~(uintptr_t)(page - 1);
     size_t map_size = (low - map_offset) + length;
@@ -933,9 +896,8 @@ struct ibv_mr *RdmaContext::registerTpuDeviceMemory(void *addr, size_t length,
     mrMeta.tpu_mmap_size = map_size;
     LOG(INFO) << device_name_ << ": registered TPU memory " << addr
               << " length " << length << " through host mapping " << base
-              << " (chip " << (chip >= 0 ? std::to_string(chip) : "current")
-              << ", mmap offset 0x" << std::hex << map_offset << std::dec
-              << ") with the device address as iova";
+              << " (TPU fd " << fd << ", mmap offset 0x" << std::hex
+              << map_offset << std::dec << ") with the device address as iova";
     return mr;
 }
 
@@ -957,13 +919,12 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
     }
     mrMeta.addr = addr;
     mrMeta.length = length;
-    int tpu_chip = -1;
-    if (threadTpuRegistrationHint(&tpu_chip)) {
+    if (exp.method == DmabufExport::Method::kTpuReg) {
         // Explicit TPU registration (registerLocalMemoryTpu): the caller
         // promised a chip device address, so skip the probing done for
         // ordinary memory.
-        mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta,
-                                            tpu_chip);
+        mrMeta.mr =
+            registerTpuDeviceMemory(addr, length, access, mrMeta, exp.tpu_fd);
         if (!mrMeta.mr) {
             LOG(ERROR) << device_name_ << ": explicit TPU registration of "
                        << addr << " length " << length << " failed";
@@ -1039,15 +1000,23 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
         }
     } else {
         mrMeta.mr = ibv_reg_mr(pd_, addr, length, access);
-        if (!mrMeta.mr && errno == EFAULT && tpuPeerMemEnabled())
-            mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta);
     }
 #else
-    (void)exp;
     mrMeta.mr = ibv_reg_mr(pd_, addr, length, access);
-    if (!mrMeta.mr && errno == EFAULT && tpuPeerMemEnabled())
-        mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta);
 #endif
+    // Explicit TPU registration returned above with its outer guard held.
+    // Protect the optional ordinary-MR fallback against the same mmap race.
+    if (exp.method == DmabufExport::Method::kHostReg && !mrMeta.mr &&
+        errno == EFAULT && tpuPeerMemEnabled()) {
+        tpu::RegistrationGuard guard(tpu::registrationMode());
+        if (guard.error()) {
+            LOG(ERROR) << "TPU fallback registration guard failed: "
+                       << strerror(guard.error());
+            return ERR_CONTEXT;
+        }
+        mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta,
+                                            tpuDeviceFd(-1));
+    }
     if (!mrMeta.mr) {
         PLOG(ERROR) << "Failed to register memory " << addr << " length "
                     << length << " dmabuf_offset " << exp.offset << " on "
@@ -1164,7 +1133,10 @@ int RdmaContext::preTouchMemory(void *addr, size_t length) {
         return ret;
     }
     if (!mrMeta.mr) return 0;  // skipped on a non-paired Data Direct NIC
-    return ibv_dereg_mr(mrMeta.mr);
+    ret = ibv_dereg_mr(mrMeta.mr);
+    if (!ret && mrMeta.tpu_mmap_base)
+        munmap(mrMeta.tpu_mmap_base, mrMeta.tpu_mmap_size);
+    return ret;
 }
 
 uint32_t RdmaContext::rkey(void *addr) {

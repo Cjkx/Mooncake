@@ -193,14 +193,6 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                       update_metadata);
 }
 
-int TransferEngine::registerLocalMemoryTpu(void* dev_addr, size_t length,
-                                           int chip,
-                                           const std::string& location,
-                                           bool remote_accessible) {
-    return impl_->registerLocalMemoryTpu(dev_addr, length, chip, location,
-                                         remote_accessible);
-}
-
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
     return impl_->unregisterLocalMemory(addr, update_metadata);
 }
@@ -1266,6 +1258,26 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+int TransferEngine::registerLocalMemoryTpu(void* dev_addr, size_t length,
+                                           int chip,
+                                           const std::string& location,
+                                           bool remote_accessible) {
+#ifdef USE_TENT
+    if (use_tent_) return ERR_NOT_IMPLEMENTED;
+#endif
+    const int encoded = tpuDeviceIndex(reinterpret_cast<uintptr_t>(dev_addr));
+    // A zero tag is indistinguishable from a raw runtime pointer. Only the
+    // explicit raw-address API may override it.
+    if (chip == kAutoTpuChip || (chip == -1 && encoded != 0)) chip = encoded;
+    if (chip < -1 || chip >= 64 || (encoded != 0 && chip != encoded)) {
+        LOG(ERROR) << "TPU chip " << chip << " conflicts with device address "
+                   << dev_addr;
+        return ERR_INVALID_ARGUMENT;
+    }
+    return impl_->registerLocalMemoryTpu(dev_addr, length, chip, location,
+                                         remote_accessible);
+}
+
 namespace {
 
 #ifdef USE_TENT

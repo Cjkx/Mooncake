@@ -102,7 +102,7 @@ struct MemoryRegionMeta {
     void *addr;
     size_t length;
     struct ibv_mr *mr;
-    // MC_TPU_PEER_MEM only: host mapping created for a TPU device address and
+    // TPU registration: host mapping created for a TPU device address and
     // released together with the MR.
     void *tpu_mmap_base = nullptr;
     size_t tpu_mmap_size = 0;
@@ -115,7 +115,8 @@ struct MemoryRegionMeta {
 // per NIC. Host memory (and the nvidia-peermem path) yields kHostReg with no
 // fd, taking the plain ibv_reg_mr path.
 struct DmabufExport {
-    enum class Method { kHostReg, kDmabufReg };
+    enum class Method { kHostReg, kDmabufReg, kTpuReg };
+    int tpu_fd = -1;  // Borrowed from the runtime; never close as dma_buf.
     Method method = Method::kHostReg;
     int fd = -1;          // live dma_buf fd; -1 when not applicable
     uint64_t offset = 0;  // offset of addr within the exported allocation
@@ -127,15 +128,6 @@ struct DmabufExport {
     void *alloc_base = nullptr;
     int device = -1;
 };
-
-// Mooncake fork: explicit TPU registration (TransferEngine::
-// registerLocalMemoryTpu). The hint lives in thread-local storage and applies
-// to every registration made on this thread until it is cleared, which the
-// transport does when the call that set it returns.
-void setThreadTpuRegistrationHint(bool enabled, int chip);
-// Returns true when the hint is set; *chip receives -1 (keep the runtime's
-// current chip) or the chip number to select.
-bool threadTpuRegistrationHint(int *chip);
 
 // RdmaContext represents the set of resources controlled by each local NIC,
 // including Memory Region, CQ, EndPoint (QPs), etc.
@@ -158,6 +150,9 @@ class RdmaContext {
     int deconstruct();
 
    public:
+    // Resolve on the caller thread, before dispatching work to NIC threads.
+    static int tpuDeviceFd(int chip);
+
     // Memory Region Management
     int registerMemoryRegion(void *addr, size_t length, int access);
 
@@ -201,13 +196,10 @@ class RdmaContext {
     // MC_TPU_PEER_MEM or registerLocalMemoryTpu: map a TPU device address
     // through the TPU runtime (tpuRtGetFd + mmap) and register the host
     // mapping with the device address as iova, so peers can address the
-    // buffer by the device address. chip >= 0 selects that chip with
-    // tpuRtSetDevice() before the descriptor is taken; -1 keeps the runtime's
-    // current chip.
+    // buffer by the device address. fd is borrowed from the TPU runtime.
     struct ibv_mr *registerTpuDeviceMemory(void *addr, size_t length,
-                                           int access,
-                                           MemoryRegionMeta &mrMeta,
-                                           int chip = -1);
+                                           int access, MemoryRegionMeta &mrMeta,
+                                           int fd);
 
     // True when this NIC can register the exported GPU memory through Data
     // Direct: its Data Direct function and the GPU share a PCI root, or the

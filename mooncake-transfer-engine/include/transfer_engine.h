@@ -171,17 +171,16 @@ class TransferEngine {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
-    // Mooncake fork: register memory that lives in TPU chip memory, given its
-    // device address (a torch_tpu tensor's data_ptr()). The address is
-    // published unchanged, so peers address this memory with the same value.
-    // chip >= 0 makes the transport select that chip with tpuRtSetDevice()
-    // before it takes the device descriptor; -1 keeps the runtime's current
-    // chip. Unlike the MC_TPU_PEER_MEM environment variable this does not
-    // depend on the error code of a failed ordinary registration. Only the
-    // RDMA transport can carry TPU memory; other installed transports fail
-    // the registration, which rolls back. Call unregisterLocalMemory() with
-    // the same device address when done.
-    int registerLocalMemoryTpu(void* dev_addr, size_t length, int chip = -1,
+    // torch_tpu UnifiedAddr encodes the device in bits 63:58 (including
+    // device zero). Raw tpuRtMalloc addresses have no tag: pass their chip
+    // explicitly, or -1 for the caller's current device. Keep the full
+    // address for transfers and unregisterLocalMemory().
+    static constexpr int kAutoTpuChip = -2;
+    static constexpr int tpuDeviceIndex(uint64_t addr) {
+        return static_cast<int>(addr >> 58);
+    }
+    int registerLocalMemoryTpu(void* dev_addr, size_t length,
+                               int chip = kAutoTpuChip,
                                const std::string& location = kWildcardLocation,
                                bool remote_accessible = true);
 

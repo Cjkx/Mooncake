@@ -8,9 +8,12 @@ Keep in sync with the bindings in
 
 import asyncio
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
 
 from typing_extensions import Buffer
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 SUPPORT_CUDA: bool
 SUPPORT_EFA: bool
@@ -354,7 +357,27 @@ class TransferEngine:
         location: str = "*",
         remote_accessible: bool = True,
     ) -> int: ...
+    @overload
+    def register_tpu_memory(
+        self,
+        dev_addr: int,
+        capacity: int,
+        chip: int = -2,
+        location: str = "*",
+        remote_accessible: bool = True,
+    ) -> int: ...
+    @overload
+    def register_tpu_memory(
+        self,
+        tensor: Tensor,
+        *,
+        location: str = "*",
+        remote_accessible: bool = True,
+    ) -> int: ...
+    @overload
     def unregister_memory(self, buffer_addr: int, /) -> int: ...
+    @overload
+    def unregister_memory(self, tensor: Tensor) -> int: ...
     def batch_register_memory(
         self,
         buffer_addresses: Sequence[int],
