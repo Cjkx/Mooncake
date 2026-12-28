@@ -1075,13 +1075,15 @@ int initiator() {
         // --use_tpu: declare the buffer a TPU device address up front, so the
         // registration does not depend on MC_TPU_PEER_MEM or on the error code
         // of a failed ordinary registration.
-        int rc = FLAGS_use_tpu
-                     ? engine->registerLocalMemoryTpu(addr[i],
-                                                      FLAGS_buffer_size,
-                                                      FLAGS_tpu_chip,
-                                                      getLocationName(i))
-                     : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
-                                                   getLocationName(i));
+        int rc =
+            FLAGS_use_tpu
+                ?  // The buffer was just allocated on this thread's current
+                // device, so register by that rather than by number.
+                engine->registerLocalMemoryTpu(addr[i], FLAGS_buffer_size,
+                                               /*logical=*/-1,
+                                               getLocationName(i))
+                : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
+                                              getLocationName(i));
         LOG_ASSERT(!rc);
     }
 
@@ -1153,13 +1155,15 @@ int target() {
         // --use_tpu: declare the buffer a TPU device address up front, so the
         // registration does not depend on MC_TPU_PEER_MEM or on the error code
         // of a failed ordinary registration.
-        int rc = FLAGS_use_tpu
-                     ? engine->registerLocalMemoryTpu(addr[i],
-                                                      FLAGS_buffer_size,
-                                                      FLAGS_tpu_chip,
-                                                      getLocationName(i))
-                     : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
-                                                   getLocationName(i));
+        int rc =
+            FLAGS_use_tpu
+                ?  // The buffer was just allocated on this thread's current
+                // device, so register by that rather than by number.
+                engine->registerLocalMemoryTpu(addr[i], FLAGS_buffer_size,
+                                               /*logical=*/-1,
+                                               getLocationName(i))
+                : engine->registerLocalMemory(addr[i], FLAGS_buffer_size,
+                                              getLocationName(i));
         LOG_ASSERT(!rc);
     }
 

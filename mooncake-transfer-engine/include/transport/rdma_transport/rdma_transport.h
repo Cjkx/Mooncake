@@ -84,7 +84,9 @@ class RdmaTransport : public Transport {
     int unregisterLocalMemoryBatch(
         const std::vector<void *> &addr_list) override;
 
-    int registerLocalMemoryTpu(void *addr, size_t length, int chip,
+    // logical is a torch_tpu device index, mapped to the physical chip
+    // through the runtime's host-to-device map; -1 keeps the current device.
+    int registerLocalMemoryTpu(void *addr, size_t length, int logical,
                                const std::string &location,
                                bool remote_accessible) override;
 

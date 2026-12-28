@@ -171,16 +171,22 @@ class TransferEngine {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
-    // torch_tpu UnifiedAddr encodes the device in bits 63:58 (including
-    // device zero). Raw tpuRtMalloc addresses have no tag: pass their chip
-    // explicitly, or -1 for the caller's current device. Keep the full
-    // address for transfers and unregisterLocalMemory().
-    static constexpr int kAutoTpuChip = -2;
-    static constexpr int tpuDeviceIndex(uint64_t addr) {
+    // TPU memory is named by a LOGICAL device index: the number torch_tpu
+    // exposes as tensor.device.index, which also sits in bits 63:58 of a
+    // tensor's data_ptr(). On a C2C grid that is not the physical chip, so
+    // the index is always translated through the runtime's host-to-device
+    // map before a chip is selected. The full address is what transfers and
+    // unregisterLocalMemory() use.
+    static constexpr int tpuLogicalDevice(uint64_t addr) {
         return static_cast<int>(addr >> 58);
     }
+    // Take the device index from the address (its tag must be non-zero).
+    static constexpr int kAutoTpuDevice = -2;
+    // logical is the device index of the memory, kAutoTpuDevice to take it
+    // from a tagged address, or -1 for the caller's current device. For a
+    // tagged address an explicit index has to match the tag.
     int registerLocalMemoryTpu(void* dev_addr, size_t length,
-                               int chip = kAutoTpuChip,
+                               int logical = kAutoTpuDevice,
                                const std::string& location = kWildcardLocation,
                                bool remote_accessible = true);
 

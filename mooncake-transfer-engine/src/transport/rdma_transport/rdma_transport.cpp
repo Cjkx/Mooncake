@@ -425,8 +425,8 @@ int RdmaTransport::registerLocalMemory(void *addr, size_t length,
                                        update_metadata, false);
 }
 
-int RdmaTransport::registerLocalMemoryTpu(void *addr, size_t length, int chip,
-                                          const std::string &name,
+int RdmaTransport::registerLocalMemoryTpu(void *addr, size_t length,
+                                          int logical, const std::string &name,
                                           bool remote_accessible) {
     // Validate before chunking: no chunk may wrap into another chip window.
     if (!tpu::validRange(reinterpret_cast<uintptr_t>(addr), length))
@@ -447,8 +447,14 @@ int RdmaTransport::registerLocalMemoryTpu(void *addr, size_t length, int chip,
     }
     LOG_FIRST_N(INFO, 1) << "TPU registration mode: "
                          << (legacy ? "legacy (serialized)" : "by_addr");
-    int fd = RdmaContext::tpuDeviceFd(chip);
+    // Resolve on the caller: the runtime's device is per thread. logical < 0
+    // keeps the caller's current device; otherwise it is a torch_tpu device
+    // index and is mapped to its physical chip.
+    const int fd = logical < 0 ? RdmaContext::tpuCurrentDeviceFd()
+                               : RdmaContext::tpuLogicalDeviceFd(logical);
     if (fd < 0) return ERR_CONTEXT;
+    LOG(INFO) << "TPU memory " << addr << ": device " << logical
+              << ", device fd " << fd;
     return registerLocalMemoryInternal(addr, length, name, remote_accessible,
                                        true, legacy, fd);
 }

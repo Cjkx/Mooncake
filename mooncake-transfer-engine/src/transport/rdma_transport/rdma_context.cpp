@@ -833,7 +833,8 @@ bool tpuPeerMemEnabled() {
 
 }  // namespace
 
-int RdmaContext::tpuDeviceFd(int chip) {
+namespace {
+const tpu::Runtime &tpuRuntime() {
     static const auto rt = [] {
         tpu::Runtime api;
         void *handle = dlopen("libtpuv7_rt.so", RTLD_NOW | RTLD_LOCAL);
@@ -847,13 +848,42 @@ int RdmaContext::tpuDeviceFd(int chip) {
             dlsym(handle, "tpuRtGetDevice"));
         api.set_device = reinterpret_cast<tpu::Runtime::Set>(
             dlsym(handle, "tpuRtSetDevice"));
+        // tpuGetHostToDeviceMap lives in libtpurt, which ships with the
+        // torch_tpu SDK. Loaded on demand; it is required to register by a
+        // device index and not needed for the caller's current device.
+        void *tpurt = dlopen("libtpurt.so", RTLD_NOW | RTLD_LOCAL);
+        if (tpurt)
+            api.host_to_device = reinterpret_cast<tpu::Runtime::Map>(
+                dlsym(tpurt, "tpuGetHostToDeviceMap"));
         return api;
     }();
-    const int fd = rt.borrowFd(chip);
+    return rt;
+}
+}  // namespace
+
+int RdmaContext::tpuCurrentDeviceFd() {
+    const int fd = tpuRuntime().borrowFd(-1);
     if (fd < 0)
-        LOG(ERROR)
-            << "Cannot resolve TPU descriptor or restore device for chip "
-            << chip;
+        LOG(ERROR) << "Cannot resolve the TPU descriptor of the current "
+                      "device";
+    return fd;
+}
+
+int RdmaContext::tpuLogicalDeviceFd(int logical) {
+    const auto &rt = tpuRuntime();
+    const int physical = rt.physicalOf(logical);
+    if (physical < 0) {
+        // Without a usable map a device index cannot be shown to name any
+        // particular chip, so refuse instead of guessing one.
+        LOG(ERROR) << "Cannot map TPU device " << logical
+                   << " to a physical chip: tpuGetHostToDeviceMap is "
+                      "unavailable or has no entry for it (libtpurt.so)";
+        return -1;
+    }
+    const int fd = rt.borrowFd(physical);
+    if (fd < 0)
+        LOG(ERROR) << "Cannot select physical TPU chip " << physical
+                   << " for device " << logical;
     return fd;
 }
 
@@ -1015,7 +1045,7 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
             return ERR_CONTEXT;
         }
         mrMeta.mr = registerTpuDeviceMemory(addr, length, access, mrMeta,
-                                            tpuDeviceFd(-1));
+                                            tpuCurrentDeviceFd());
     }
     if (!mrMeta.mr) {
         PLOG(ERROR) << "Failed to register memory " << addr << " length "

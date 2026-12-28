@@ -362,7 +362,7 @@ class TransferEngine:
         self,
         dev_addr: int,
         capacity: int,
-        chip: int = -2,
+        chip: int | None = None,
         location: str = "*",
         remote_accessible: bool = True,
     ) -> int: ...

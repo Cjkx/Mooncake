@@ -142,7 +142,8 @@ class TransferEngineImpl {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
-    int registerLocalMemoryTpu(void* dev_addr, size_t length, int chip,
+    // logical is a torch_tpu device index, -1 for the caller's current device.
+    int registerLocalMemoryTpu(void* dev_addr, size_t length, int logical,
                                const std::string& location,
                                bool remote_accessible);
 
@@ -430,7 +431,8 @@ class TransferEngineImpl {
         uint64_t length;
         std::string location;
         bool remote_accessible;
-        std::optional<int> tpu_chip = std::nullopt;
+        // TPU memory only: its torch_tpu device index.
+        std::optional<int> tpu_logical = std::nullopt;
         int registerOn(Transport* transport, bool update_metadata) const;
     };
 

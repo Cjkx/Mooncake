@@ -112,30 +112,50 @@ class RegistrationGuard {
     int error_ = 0;
 };
 
-// The runtime selects devices per thread. Resolve its borrowed fd once on
-// the caller, not in NIC workers, including when chip == -1 (current device).
+// A torch_tpu pointer carries its LOGICAL device in bits 63:58, which is the
+// number torch_tpu exposes as tensor.device.index. On a C2C grid that is not
+// the physical chip: torch_tpu resolves it through tpuSetDevice() in
+// libtpurt, while Mooncake only links libtpuv7_rt, whose tpuRtSetDevice()
+// takes the PHYSICAL chip. Passing a logical index there silently registers a
+// different chip, so a device index is always translated through the
+// runtime's host-to-device map (tpuGetHostToDeviceMap, the same lookup SCCL
+// does in sccl/src/rdma.cpp) before a chip is selected.
 struct Runtime {
     using Get = int (*)(int *);
     using Set = int (*)(int);
+    using Map = int (*)(int *, const int **);
     Get get_fd = nullptr;
     Get get_device = nullptr;
     Set set_device = nullptr;
+    Map host_to_device = nullptr;  // tpuGetHostToDeviceMap (libtpurt)
 
-    int borrowFd(int chip) const {
-        if (!get_fd || chip < -1) return -1;
+    // fd of a PHYSICAL chip. physical == -1 keeps the current device.
+    int borrowFd(int physical) const {
+        if (!get_fd || physical < -1) return -1;
         int fd = -1;
-        if (chip == -1) return get_fd(&fd) == 0 ? fd : -1;
+        if (physical == -1) return get_fd(&fd) == 0 && fd >= 0 ? fd : -1;
         if (!get_device || !set_device) return -1;
         int previous = -1;
         // A fresh thread may not yet have a device to restore.
         if (get_device(&previous) != 0) previous = -1;
-        if (previous != chip && set_device(chip) != 0) return -1;
+        if (previous != physical && set_device(physical) != 0) return -1;
         int current = -1;
-        const bool ok =
-            get_device(&current) == 0 && current == chip && get_fd(&fd) == 0;
-        if (previous >= 0 && previous != chip && set_device(previous) != 0)
+        const bool ok = get_device(&current) == 0 && current == physical &&
+                        get_fd(&fd) == 0 && fd >= 0;
+        if (previous >= 0 && previous != physical && set_device(previous) != 0)
             return -1;
         return ok ? fd : -1;
+    }
+
+    // Physical chip of a LOGICAL device index, or -1 when it cannot be
+    // resolved. A device index is never taken for a chip number as it is.
+    int physicalOf(int logical) const {
+        if (logical < 0 || !host_to_device) return -1;
+        int count = 0;
+        const int *map = nullptr;
+        if (host_to_device(&count, &map) != 0 || !map || count <= 0) return -1;
+        if (logical >= count || map[logical] < 0) return -1;
+        return map[logical];
     }
 };
 }  // namespace mooncake::tpu

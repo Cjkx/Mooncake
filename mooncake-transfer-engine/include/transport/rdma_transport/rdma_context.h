@@ -151,7 +151,11 @@ class RdmaContext {
 
    public:
     // Resolve on the caller thread, before dispatching work to NIC threads.
-    static int tpuDeviceFd(int chip);
+    // fd of the caller's current device.
+    static int tpuCurrentDeviceFd();
+    // A torch_tpu device index, translated to the physical chip through the
+    // runtime's host-to-device map before use.
+    static int tpuLogicalDeviceFd(int logical);
 
     // Memory Region Management
     int registerMemoryRegion(void *addr, size_t length, int access);

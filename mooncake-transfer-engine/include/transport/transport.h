@@ -675,6 +675,7 @@ class Transport {
         const std::vector<void *> &addr_list) = 0;
 
     // Never pass a device address to a transport that expects host memory.
+    // logical is a torch_tpu device index (-1: the caller's current device).
     virtual int registerLocalMemoryTpu(void *, size_t, int, const std::string &,
                                        bool) {
         return -ENOTSUP;

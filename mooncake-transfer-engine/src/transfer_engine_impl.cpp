@@ -787,7 +787,7 @@ bool TransferEngineImpl::checkOverlap(void* addr, uint64_t length) {
 }
 
 int TransferEngineImpl::registerLocalMemoryTpu(void* dev_addr, size_t length,
-                                               int chip,
+                                               int logical,
                                                const std::string& location,
                                                bool remote_accessible) {
     if (length == 0) {
@@ -795,17 +795,17 @@ int TransferEngineImpl::registerLocalMemoryTpu(void* dev_addr, size_t length,
             << "Transfer Engine does not support zero length memory region";
         return ERR_INVALID_ARGUMENT;
     }
-    if (!dev_addr || chip < -1 ||
+    if (!dev_addr || logical < -1 ||
         length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(dev_addr))
         return ERR_INVALID_ARGUMENT;
-    return registerRegion({dev_addr, length, location, remote_accessible, chip},
-                          true);
+    return registerRegion(
+        {dev_addr, length, location, remote_accessible, logical}, true);
 }
 
 int TransferEngineImpl::MemoryRegion::registerOn(Transport* transport,
                                                  bool update_metadata) const {
-    if (tpu_chip)
-        return transport->registerLocalMemoryTpu(addr, length, *tpu_chip,
+    if (tpu_logical)
+        return transport->registerLocalMemoryTpu(addr, length, *tpu_logical,
                                                  location, remote_accessible);
     return transport->registerLocalMemory(addr, length, location,
                                           remote_accessible, update_metadata);
@@ -823,7 +823,7 @@ int TransferEngineImpl::registerRegion(const MemoryRegion& region,
                                        bool update_metadata) {
     if (!region.length) return ERR_INVALID_ARGUMENT;
     auto transports = multi_transports_->listTransports();
-    if (region.tpu_chip && transports.empty()) return ERR_NOT_IMPLEMENTED;
+    if (region.tpu_logical && transports.empty()) return ERR_NOT_IMPLEMENTED;
     std::vector<MemoryRegion> regions = {region};
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)

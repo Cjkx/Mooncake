@@ -120,4 +120,55 @@ TEST(TpuRegistration, ProcessExitReleasesFileLock) {
     EXPECT_EQ(RegistrationGuard(Mode::Legacy, path, 100ms).error(), 0);
     unlink(path);
 }
+
+// The grid reported upstream: device 2 lives on physical chip 18, while
+// device 0 is the identity. Registering by device index must reach the chip
+// the map names, never the chip of the same number.
+constexpr int kDeviceToPhysical[] = {0, 9, 18, 3};
+constexpr int kMapCount = 4;
+int fakeHostToDeviceMap(int *count, const int **map) {
+    *count = kMapCount;
+    *map = kDeviceToPhysical;
+    return 0;
+}
+Runtime mappedRuntime() {
+    Runtime rt = runtime;
+    rt.host_to_device = fakeHostToDeviceMap;
+    return rt;
+}
+
+TEST(TpuRegistration, DeviceIndexSelectsItsPhysicalChip) {
+    const auto rt = mappedRuntime();
+    EXPECT_EQ(rt.physicalOf(2), 18);
+    EXPECT_EQ(rt.physicalOf(0), 0);
+    current_chip = 0;
+    EXPECT_EQ(rt.borrowFd(rt.physicalOf(2)), 118);
+    EXPECT_EQ(current_chip, 0);
+}
+
+TEST(TpuRegistration, DeviceIndexIsNeverTakenForAChipNumber) {
+    // No map: a device index cannot be resolved, so it is refused rather
+    // than used as a physical chip (that is the upstream failure).
+    EXPECT_EQ(runtime.physicalOf(0), -1);
+    EXPECT_EQ(runtime.physicalOf(2), -1);
+    // A map that is present but unusable must not fall back to a guess.
+    Runtime broken = mappedRuntime();
+    broken.host_to_device = [](int *count, const int **map) {
+        *count = kMapCount;
+        *map = nullptr;
+        return 0;
+    };
+    EXPECT_EQ(broken.physicalOf(1), -1);
+    // Out of range.
+    EXPECT_EQ(mappedRuntime().physicalOf(-1), -1);
+    EXPECT_EQ(mappedRuntime().physicalOf(kMapCount), -1);
+}
+
+TEST(TpuRegistration, CurrentDeviceNeedsNoMap) {
+    // -1 means the caller's current device, which torch_tpu has already
+    // selected; it works without a map and leaves that device selected.
+    current_chip = 7;
+    EXPECT_EQ(runtime.borrowFd(-1), 107);
+    EXPECT_EQ(current_chip, 7);
+}
 }  // namespace
