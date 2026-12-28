@@ -2045,15 +2045,13 @@ PYBIND11_MODULE(engine, m) {
                    bool remote_accessible) {
                     // chip is always a torch_tpu device index. A tagged
                     // address (bits 63:58 set, e.g. tensor.data_ptr()) names
-                    // its device already, so an explicit chip then has to
-                    // agree with it. An untagged raw tpuRtMalloc pointer does
-                    // not: without chip the caller's current device is used.
+                    // its device already; an explicit chip that disagrees
+                    // with it is rejected by the engine with -1, like any
+                    // other invalid registration. An untagged raw
+                    // tpuRtMalloc pointer carries no device: without chip
+                    // the caller's current device is used.
                     const int tagged =
                         TransferEngine::tpuLogicalDevice(dev_addr);
-                    if (chip && tagged && *chip != tagged)
-                        throw py::value_error(
-                            "chip does not match the device of this "
-                            "unified address");
                     const int current = -1;
                     const int logical =
                         chip ? *chip : (tagged ? tagged : current);
